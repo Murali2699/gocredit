@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec > >(tee /var/log/gocredit-bootstrap.log) 2>&1
+echo "=== Starting bootstrap for node-${node_index} ==="
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Fetch EC2 private IP via IMDSv2
+IMDS_TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+PRIVATE_IP=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+HOSTNAME="node-${node_index}"
+hostnamectl set-hostname "$HOSTNAME"
+
+# Base packages + Docker + Postgres client
+apt-get update -y
+apt-get install -y curl gnupg lsb-release jq unzip ca-certificates docker.io postgresql-client
+
+systemctl enable --now docker
+
+# HashiCorp official APT repository (Nomad 2.x/stable + Consul)
+curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" > /etc/apt/sources.list.d/hashicorp.list
+apt-get update -y
+apt-get install -y consul nomad
+
+# Host volume directory for Postgres PGDATA (UID/GID 999 = postgres in container)
+mkdir -p /opt/nomad/volumes/pgdata /opt/nomad/data /opt/consul
+chown -R 999:999 /opt/nomad/volumes/pgdata
+chmod 0700 /opt/nomad/volumes/pgdata
+
+# Forward .consul DNS queries to local Consul DNS (port 8600)
+mkdir -p /etc/systemd/resolved.conf.d
+cat <<EOF >/etc/systemd/resolved.conf.d/consul.conf
+[Resolve]
+DNS=127.0.0.1:8600
+DNSSEC=false
+Domains=~consul
+EOF
+systemctl restart systemd-resolved
+
+# Consul configuration (Server + Client on all 3 nodes)
+cat <<EOF >/etc/consul.d/consul.hcl
+datacenter = "dc1"
+data_dir   = "/opt/consul"
+node_name  = "$HOSTNAME"
+bind_addr  = "$PRIVATE_IP"
+client_addr = "0.0.0.0"
+
+server           = true
+bootstrap_expect = 3
+ui_config {
+  enabled = true
+}
+
+retry_join = ["provider=aws tag_key=Cluster tag_value=${cluster_name} region=${aws_region}"]
+
+ports {
+  dns = 8600
+}
+
+recursors = ["169.254.169.253"]
+EOF
+
+chown -R consul:consul /etc/consul.d /opt/consul
+systemctl enable --now consul
+
+# Nomad configuration (Server + Client on all 3 nodes, ACLs enabled, host_volume pgdata)
+cat <<EOF >/etc/nomad.d/nomad.hcl
+datacenter = "dc1"
+data_dir   = "/opt/nomad/data"
+name       = "$HOSTNAME"
+bind_addr  = "0.0.0.0"
+
+advertise {
+  http = "$PRIVATE_IP"
+  rpc  = "$PRIVATE_IP"
+  serf = "$PRIVATE_IP"
+}
+
+server {
+  enabled          = true
+  bootstrap_expect = 3
+}
+
+client {
+  enabled = true
+  servers = ["127.0.0.1:4647"]
+
+  host_volume "pgdata" {
+    path      = "/opt/nomad/volumes/pgdata"
+    read_only = false
+  }
+}
+
+acl {
+  enabled = true
+}
+
+consul {
+  address = "127.0.0.1:8500"
+}
+
+plugin "docker" {
+  config {
+    allow_privileged = false
+    volumes {
+      enabled = true
+    }
+    gc {
+      image = false
+    }
+  }
+}
+
+plugin "raw_exec" {
+  config {
+    enabled = true
+  }
+}
+EOF
+
+chown -R nomad:nomad /etc/nomad.d
+systemctl enable --now nomad
+
+# Build local Docker images for Patroni+Postgres17+pgBackRest and Heartbeat Writer
+mkdir -p /opt/gocredit/docker/patroni /opt/gocredit/docker/heartbeat
+
+cat <<'EOF' >/opt/gocredit/docker/patroni/Dockerfile
+FROM postgres:17-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip python3-psycopg2 pgbackrest curl jq ca-certificates \
+    && pip3 install --no-cache-dir --break-system-packages "patroni[consul]>=4.0,<5.0" \
+    && mkdir -p /var/log/pgbackrest /var/spool/pgbackrest /etc/pgbackrest /etc/patroni \
+    && chown -R postgres:postgres /var/log/pgbackrest /var/spool/pgbackrest /etc/pgbackrest /etc/patroni \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+USER postgres
+EOF
+
+docker build -t gocredit-patroni:17 /opt/gocredit/docker/patroni
+
+cat <<'EOF' >/opt/gocredit/docker/heartbeat/Dockerfile
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir "psycopg[binary]>=3.1"
+EOF
+
+docker build -t gocredit-heartbeat:latest /opt/gocredit/docker/heartbeat
+
+touch /var/log/user-data-done
+echo "=== Bootstrap complete for node-${node_index} ==="
